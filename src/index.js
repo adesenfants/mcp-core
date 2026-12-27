@@ -1,18 +1,21 @@
 // ============================================================================
-// mcp-core (v3.0.0)
+// mcp-core (v3.1.0)
 // Pluggable, auto-discoverable Cloudflare Workers MCP Core router with:
 //   - D1 plugin registry (mcp_plugins + catalog_meta)
+//   - Machine-readable plugin directory (GET /registry/directory)
 //   - Deployment-timestamp (deployed_at) + SHA-256 schema_hash versioning
 //   - Constant-time Bearer token auth on registration & discovery mutations
 //   - Passive X-Plugin-Deployed-At drift detection & background refresh
 // ============================================================================
+
+import { DIRECTORY_VERSION, OFFICIAL_PLUGIN_DIRECTORY } from "./directory.js";
 
 const BOOT_TIME = new Date().toISOString();
 
 function getRouterInfo(env) {
   return {
     name: "mcp-core",
-    version: env?.CORE_VERSION || "3.0.0",
+    version: env?.CORE_VERSION || "3.1.0",
     deployed_at: env?.CORE_DEPLOYED_AT || BOOT_TIME,
     protocol: "mcp-pluggable-v1",
   };
@@ -32,7 +35,6 @@ function jsonRpc(id, body) {
   });
 }
 
-// Constant-time string equality for Bearer token validation
 function timingSafeEqual(a, b) {
   const enc = new TextEncoder();
   const ba = enc.encode(String(a || ""));
@@ -113,6 +115,32 @@ async function listPlugins(env) {
     last_seen_at: r.last_seen_at,
     updated_at: r.updated_at,
   }));
+}
+
+async function buildDirectoryPayload(env, categoryFilter = null) {
+  const installed = await listPlugins(env);
+  const byId = new Map(installed.map((p) => [p.plugin_id, p]));
+  const cat = categoryFilter ? String(categoryFilter).trim().toLowerCase() : null;
+  const plugins = OFFICIAL_PLUGIN_DIRECTORY
+    .filter((p) => !cat || p.category === cat)
+    .map((p) => {
+      const live = byId.get(p.plugin_id);
+      return {
+        ...p,
+        installed: Boolean(live),
+        installed_version: live?.version || null,
+        installed_deployed_at: live?.deployed_at || null,
+        installed_status: live?.status || null,
+      };
+    });
+  return {
+    directory_version: DIRECTORY_VERSION,
+    core_repo: "https://github.com/mdesenfants/mcp-core",
+    total_plugins: plugins.length,
+    installed_count: plugins.filter((p) => p.installed).length,
+    categories: [...new Set(OFFICIAL_PLUGIN_DIRECTORY.map((p) => p.category))].sort(),
+    plugins,
+  };
 }
 
 async function upsertPlugin(env, manifest) {
@@ -220,12 +248,25 @@ async function checkPassiveDrift(env, plugin, resp) {
   } catch {}
 }
 
-const CORE_CATALOG_TOOL = {
-  name: "core_catalog",
-  description: "Inspect mcp-core version, catalog_version, and all auto-discovered plugins with their semver, deployed_at timestamps, and schema hashes.",
-  annotations: { title: "Inspect MCP Core Plugin Catalog", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  inputSchema: { type: "object", properties: {} },
-};
+const CORE_TOOLS = [
+  {
+    name: "core_catalog",
+    description: "Inspect mcp-core version, catalog_version, and all auto-discovered plugins currently registered in D1 with their semver, deployed_at timestamps, and schema hashes.",
+    annotations: { title: "Inspect MCP Core Plugin Catalog", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "core_directory",
+    description: "Browse the official machine-readable directory of all 19 1-click mcp-plugin-* repositories (with repo URLs, Deploy to Cloudflare links, required bindings, and whether each plugin is installed on this Core).",
+    annotations: { title: "Browse Official MCP Plugin Directory", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", description: "Optional filter: engineering, utilities, math, logic, data, quant, dashboard, stateful, ai, integrations." },
+      },
+    },
+  },
+];
 
 async function handleMcpPost(request, env, ctx) {
   const publicOrigin = new URL(request.url).origin;
@@ -245,14 +286,14 @@ async function handleMcpPost(request, env, ctx) {
         protocolVersion: params?.protocolVersion || "2025-03-26",
         capabilities: { tools: { listChanged: true } },
         serverInfo: { ...getRouterInfo(env), catalog_version: meta.catalog_version },
-        instructions: "mcp-core routes MCP tools and HTTP UIs across registered Cloudflare Worker plugins. Call core_catalog to inspect installed plugins and deployment timestamps.",
+        instructions: "mcp-core routes MCP tools and HTTP UIs across registered Cloudflare Worker plugins. Call core_catalog to inspect installed plugins or core_directory to browse available 1-click plugins.",
       },
     });
   }
 
   if (method === "tools/list") {
     const plugins = await listPlugins(env);
-    const tools = [CORE_CATALOG_TOOL];
+    const tools = [...CORE_TOOLS];
     for (const p of plugins) {
       if (p.status !== "healthy") continue;
       for (const t of p.tools) {
@@ -273,6 +314,12 @@ async function handleMcpPost(request, env, ctx) {
             text: JSON.stringify({ router: getRouterInfo(env), ...meta, plugins }, null, 2),
           }],
         },
+      });
+    }
+    if (toolName === "core_directory") {
+      const payload = await buildDirectoryPayload(env, params?.arguments?.category);
+      return jsonRpc(id, {
+        result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] },
       });
     }
 
@@ -316,10 +363,12 @@ export default {
         catalog_version: meta.catalog_version,
         catalog_updated_at: meta.catalog_updated_at,
         registered_plugins: plugins.length,
+        available_directory_plugins: OFFICIAL_PLUGIN_DIRECTORY.length,
         auth_configured: Boolean(env?.PLUGIN_REGISTER_TOKEN && !env.PLUGIN_REGISTER_TOKEN.startsWith("replace-with-")),
         endpoints: {
           mcp: url.origin + "/mcp",
           catalog: url.origin + "/.well-known/mcp-catalog.json",
+          directory: url.origin + "/registry/directory",
           register: url.origin + "/registry/register",
           discover: url.origin + "/registry/discover",
         },
@@ -335,6 +384,11 @@ export default {
         registered_plugins: plugins.length,
         plugins,
       });
+    }
+
+    if (pathname === "/registry/directory" || pathname === "/.well-known/mcp-directory.json") {
+      const payload = await buildDirectoryPayload(env, url.searchParams.get("category"));
+      return jsonResp(payload);
     }
 
     if (pathname === "/registry/register" && request.method === "POST") {
@@ -361,7 +415,6 @@ export default {
           const res = await discoverHttpsPlugin(env, body.url);
           return jsonResp({ status: "discovered", ...res });
         }
-        // Re-discover all registered HTTPS plugins
         const plugins = await listPlugins(env);
         const results = [];
         for (const p of plugins) {
@@ -396,7 +449,6 @@ export default {
       return new Response("Method Not Allowed", { status: 405 });
     }
 
-    // Reverse-proxy registered plugin HTTP prefixes (e.g., /circuit/*)
     const plugins = await listPlugins(env);
     for (const p of plugins) {
       if (p.status !== "healthy" || !p.base_url) continue;
@@ -410,6 +462,6 @@ export default {
       }
     }
 
-    return jsonResp({ error: "Not Found", catalog: url.origin + "/.well-known/mcp-catalog.json" }, 404);
+    return jsonResp({ error: "Not Found", catalog: url.origin + "/.well-known/mcp-catalog.json", directory: url.origin + "/registry/directory" }, 404);
   },
 };

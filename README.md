@@ -1,6 +1,6 @@
 # mcp-core
 
-Pluggable, auto-discoverable **Cloudflare Workers MCP Core Router** with a D1 plugin registry, deployment-timestamp (`deployed_at`) + SHA-256 `schema_hash` versioning, and constant-time Bearer token registration auth.
+Pluggable, auto-discoverable **Cloudflare Workers MCP Core Router** with a D1 plugin registry, deployment-timestamp (`deployed_at`) + SHA-256 `schema_hash` versioning, machine-readable plugin directory, and constant-time Bearer token registration auth.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mdesenfants/mcp-core)
 
@@ -8,6 +8,7 @@ Pluggable, auto-discoverable **Cloudflare Workers MCP Core Router** with a D1 pl
 
 - **1-Click Deploy:** Automatically provisions the `mcp-core-registry` D1 database, applies `migrations/0001_registry.sql`, and prompts for `PLUGIN_REGISTER_TOKEN`.
 - **Auto-Discovery & Drift Detection:** Plugins expose `GET /.well-known/mcp-plugin.json` and stamp `X-Plugin-Deployed-At` + `X-Plugin-Schema-Hash` headers on responses. When a plugin is redeployed, `mcp-core` refreshes its manifest asynchronously and bumps `catalog_version`.
+- **Machine-Readable Directory:** `GET /registry/directory` (and the `core_directory` MCP tool) lists all 19 official plugins, required bindings, 1-click deploy URLs, and live `installed` status against D1.
 - **Zero-Config Routing:** Routes both MCP JSON-RPC (`POST /mcp`) and plugin web UIs (such as `/circuit/sim`, `/3d/view`, `/qr/view`, `/allowance/kiosk`) through a single endpoint.
 
 ## Quickstart (2 Minutes)
@@ -60,9 +61,11 @@ Every plugin works standalone or auto-registers with `mcp-core`.
 
 | Endpoint | Auth | Purpose |
 | :--- | :---: | :--- |
-| `POST /mcp` | Public / Access | MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) |
+| `POST /mcp` | Public / Access | MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `core_catalog`, `core_directory`) |
 | `GET /.well-known/mcp-catalog.json` | Public | Live `catalog_version`, `catalog_updated_at`, and registered plugins |
-| `GET /health` | Public | Core version, `deployed_at`, and registry summary |
+| `GET /registry/directory` | Public | Machine-readable JSON directory of all 19 official plugins + live `installed` status (`?category=` filter) |
+| `GET /.well-known/mcp-directory.json` | Public | Alias for `GET /registry/directory` |
+| `GET /health` | Public | Core version, `deployed_at`, and registry/directory summary |
 | `POST /registry/register` | Bearer | Register or update a plugin manifest |
 | `POST /registry/discover` | Bearer | Fetch `/.well-known/mcp-plugin.json` from `{ "url": "https://..." }` (or refresh all) |
 | `DELETE /registry/plugins/:id` | Bearer | Unregister a plugin and bump `catalog_version` |
