@@ -1,24 +1,33 @@
 // ============================================================================
-// mcp-core (v3.1.0)
+// mcp-core (v3.2.0)
 // Pluggable, auto-discoverable Cloudflare Workers MCP Core router with:
 //   - D1 plugin registry (mcp_plugins + catalog_meta)
+//   - Authenticated UI Marketplace (/marketplace) with built-in + custom markets
 //   - Machine-readable plugin directory (GET /registry/directory)
 //   - Deployment-timestamp (deployed_at) + SHA-256 schema_hash versioning
-//   - Constant-time Bearer token auth on registration & discovery mutations
+//   - Constant-time Bearer token & HMAC-SHA256 HttpOnly session cookie auth
 //   - Passive X-Plugin-Deployed-At drift detection & background refresh
 // ============================================================================
 
 import { DIRECTORY_VERSION, OFFICIAL_PLUGIN_DIRECTORY } from "./directory.js";
+import { renderMarketplaceHtml } from "./marketplace.js";
 
 const BOOT_TIME = new Date().toISOString();
+const SESSION_COOKIE = "mcp_core_session";
+const SESSION_TTL_SEC = 86400 * 7;
 
 function getRouterInfo(env) {
   return {
     name: "mcp-core",
-    version: env?.CORE_VERSION || "3.1.0",
+    version: env?.CORE_VERSION || "3.2.0",
     deployed_at: env?.CORE_DEPLOYED_AT || BOOT_TIME,
     protocol: "mcp-pluggable-v1",
   };
+}
+
+function isTokenConfigured(env) {
+  const t = env?.PLUGIN_REGISTER_TOKEN;
+  return Boolean(t && !String(t).startsWith("replace-with-"));
 }
 
 function jsonResp(obj, status = 200, extraHeaders = {}) {
@@ -45,18 +54,60 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-function requireRegisterAuth(request, env) {
-  const expected = env?.PLUGIN_REGISTER_TOKEN;
-  if (!expected || expected.startsWith("replace-with-")) {
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(String(secret)),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(message)));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function getCookie(request, name) {
+  const raw = request.headers.get("Cookie") || "";
+  for (const part of raw.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return decodeURIComponent(rest.join("="));
+  }
+  return "";
+}
+
+async function createSessionValue(secret) {
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
+  const sig = await hmacHex(secret, `mcp-core-session:${exp}`);
+  return `${exp}.${sig}`;
+}
+
+async function verifySessionCookie(request, env) {
+  if (!isTokenConfigured(env)) return false;
+  const val = getCookie(request, SESSION_COOKIE);
+  const [expStr, sig] = val.split(".");
+  const exp = Number(expStr);
+  if (!exp || !sig || exp < Math.floor(Date.now() / 1000)) return false;
+  const expectedSig = await hmacHex(env.PLUGIN_REGISTER_TOKEN, `mcp-core-session:${exp}`);
+  return timingSafeEqual(sig, expectedSig);
+}
+
+async function isRequestAuthenticated(request, env) {
+  if (!isTokenConfigured(env)) return false;
+  const auth = request.headers.get("Authorization") || "";
+  const match = auth.match(/^Bearer\s+(.+)$/i);
+  if (match && timingSafeEqual(match[1].trim(), env.PLUGIN_REGISTER_TOKEN)) return true;
+  return verifySessionCookie(request, env);
+}
+
+async function requireAuth(request, env) {
+  if (!isTokenConfigured(env)) {
     return jsonResp(
       { error: "PLUGIN_REGISTER_TOKEN is not configured on mcp-core. Set it as a Worker secret." },
       503
     );
   }
-  const auth = request.headers.get("Authorization") || "";
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  if (!match || !timingSafeEqual(match[1].trim(), expected)) {
-    return jsonResp({ error: "Unauthorized: valid Bearer PLUGIN_REGISTER_TOKEN required." }, 401);
+  if (!(await isRequestAuthenticated(request, env))) {
+    return jsonResp({ error: "Unauthorized: valid Bearer token or marketplace session required." }, 401);
   }
   return null;
 }
@@ -73,6 +124,25 @@ function semverGte(actual, minimum) {
     if (a[i] !== b[i]) return a[i] > b[i];
   }
   return true;
+}
+
+function slugify(s) {
+  return String(s || "market").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "market";
+}
+
+function assertSafeHttpsUrl(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl || "").trim()); } catch { throw new Error("Invalid URL."); }
+  if (u.protocol !== "https:") throw new Error("Only https:// URLs are allowed.");
+  const h = u.hostname.toLowerCase();
+  if (
+    h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") ||
+    /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
+    /^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) || h === "[::1]"
+  ) {
+    throw new Error("Private or local network URLs are not allowed.");
+  }
+  return u.toString();
 }
 
 async function computeSchemaHash(manifest) {
@@ -117,7 +187,147 @@ async function listPlugins(env) {
   }));
 }
 
-async function buildDirectoryPayload(env, categoryFilter = null) {
+async function listCustomMarkets(env) {
+  try {
+    const res = await env.REGISTRY_DB.prepare("SELECT * FROM mcp_markets ORDER BY name ASC").all();
+    return (res.results || []).map((r) => ({
+      market_id: r.market_id,
+      name: r.name,
+      url: r.url,
+      description: r.description || "",
+      enabled: Boolean(r.enabled),
+      last_synced_at: r.last_synced_at,
+      last_error: r.last_error,
+      plugins: JSON.parse(r.plugins_json || "[]"),
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function normalizeMarketPlugins(rawPlugins, marketId, marketName) {
+  if (!Array.isArray(rawPlugins)) throw new Error("Market feed must contain a 'plugins' array.");
+  return rawPlugins.slice(0, 100).map((p, idx) => {
+    const pluginId = slugify(p?.plugin_id || p?.id || p?.name || `plugin-${idx + 1}`);
+    const repoUrl = typeof p?.repo_url === "string" && /^https:\/\//i.test(p.repo_url) ? p.repo_url : null;
+    let deployUrl = typeof p?.deploy_url === "string" && /^https:\/\//i.test(p.deploy_url) ? p.deploy_url : null;
+    if (!deployUrl && repoUrl && /^https:\/\/(github|gitlab)\.com\//i.test(repoUrl)) {
+      deployUrl = "https://deploy.workers.cloudflare.com/?url=" + repoUrl;
+    }
+    return {
+      plugin_id: pluginId,
+      name: String(p?.name || pluginId).slice(0, 120),
+      category: String(p?.category || "community").toLowerCase().slice(0, 40),
+      description: String(p?.description || "").slice(0, 400),
+      repo_url: repoUrl,
+      deploy_url: deployUrl,
+      bindings: Array.isArray(p?.bindings) ? p.bindings.map(String).slice(0, 12) : [],
+      optional_env: Array.isArray(p?.optional_env) ? p.optional_env.map(String).slice(0, 12) : [],
+      http_prefixes: Array.isArray(p?.http_prefixes) ? p.http_prefixes.map(String).slice(0, 8) : [],
+      tools: Array.isArray(p?.tools) ? p.tools.map((t) => (typeof t === "string" ? t : t?.name)).filter(Boolean).slice(0, 20) : [],
+      market_id: marketId,
+      market_name: marketName,
+    };
+  });
+}
+
+async function importOrSyncMarket(env, { url, name, market_id }) {
+  const safeUrl = assertSafeHttpsUrl(url);
+  const resp = await fetch(safeUrl, { headers: { Accept: "application/json" } });
+  if (!resp.ok) throw new Error(`Market fetch failed (HTTP ${resp.status}) at ${safeUrl}`);
+  const data = await resp.json();
+  const rawPlugins = Array.isArray(data) ? data : data?.plugins;
+  const resolvedName = String(name || data?.name || new URL(safeUrl).hostname).slice(0, 100);
+  const resolvedId = slugify(market_id || data?.market_id || resolvedName);
+  if (resolvedId === "official") throw new Error("market_id 'official' is reserved for the built-in directory.");
+  const description = String(data?.description || "").slice(0, 300);
+  const plugins = normalizeMarketPlugins(rawPlugins, resolvedId, resolvedName);
+  const now = new Date().toISOString();
+
+  await env.REGISTRY_DB.prepare(`
+    INSERT INTO mcp_markets (
+      market_id, name, url, description, enabled, last_synced_at, last_error, plugins_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?, ?)
+    ON CONFLICT(market_id) DO UPDATE SET
+      name = excluded.name,
+      url = excluded.url,
+      description = excluded.description,
+      last_synced_at = excluded.last_synced_at,
+      last_error = NULL,
+      plugins_json = excluded.plugins_json,
+      updated_at = excluded.updated_at
+  `).bind(resolvedId, resolvedName, safeUrl, description, now, JSON.stringify(plugins), now, now).run();
+
+  return { market_id: resolvedId, name: resolvedName, url: safeUrl, plugin_count: plugins.length, last_synced_at: now };
+}
+
+async function buildMarketplaceOverview(env, categoryFilter = null) {
+  const [meta, installed, customMarkets] = await Promise.all([
+    getCatalogMeta(env),
+    listPlugins(env),
+    listCustomMarkets(env),
+  ]);
+  const byId = new Map(installed.map((p) => [p.plugin_id, p]));
+  const officialPlugins = OFFICIAL_PLUGIN_DIRECTORY.map((p) => ({
+    ...p,
+    market_id: "official",
+    market_name: "Official Directory",
+  }));
+
+  const allMarkets = [
+    {
+      market_id: "official",
+      name: "Official Directory",
+      url: "built-in (src/directory.js)",
+      description: "Bundled official 1-click Cloudflare Worker MCP plugins.",
+      builtin: true,
+      plugin_count: officialPlugins.length,
+      last_synced_at: null,
+      last_error: null,
+    },
+    ...customMarkets.map((m) => ({
+      market_id: m.market_id,
+      name: m.name,
+      url: m.url,
+      description: m.description,
+      builtin: false,
+      plugin_count: m.plugins.length,
+      last_synced_at: m.last_synced_at,
+      last_error: m.last_error,
+    })),
+  ];
+
+  const cat = categoryFilter ? String(categoryFilter).trim().toLowerCase() : null;
+  const combined = [...officialPlugins, ...customMarkets.flatMap((m) => m.plugins)]
+    .filter((p) => !cat || p.category === cat)
+    .map((p) => {
+      const live = byId.get(p.plugin_id);
+      return {
+        ...p,
+        installed: Boolean(live),
+        installed_version: live?.version || null,
+        installed_deployed_at: live?.deployed_at || null,
+        installed_status: live?.status || null,
+      };
+    });
+
+  return {
+    directory_version: DIRECTORY_VERSION,
+    catalog_version: meta.catalog_version,
+    core_repo: "https://github.com/mdesenfants/mcp-core",
+    total_plugins: combined.length,
+    installed_count: installed.length,
+    categories: [...new Set(combined.map((p) => p.category))].sort(),
+    markets: allMarkets,
+    installed,
+    plugins: combined,
+  };
+}
+
+async function buildDirectoryPayload(env, categoryFilter = null, includeMarkets = false) {
+  if (includeMarkets) return buildMarketplaceOverview(env, categoryFilter);
   const installed = await listPlugins(env);
   const byId = new Map(installed.map((p) => [p.plugin_id, p]));
   const cat = categoryFilter ? String(categoryFilter).trim().toLowerCase() : null;
@@ -152,8 +362,8 @@ async function upsertPlugin(env, manifest) {
 
   const transport = manifest.transport || "https";
   let baseUrl = manifest.base_url ? String(manifest.base_url).replace(/\/+$/, "") : null;
-  if (transport === "https" && (!baseUrl || !/^https:\/\/[^/\s]+/i.test(baseUrl))) {
-    throw new Error("HTTPS plugins must provide a valid https:// base_url.");
+  if (transport === "https") {
+    baseUrl = assertSafeHttpsUrl(baseUrl).replace(/\/+$/, "");
   }
 
   const now = new Date().toISOString();
@@ -221,8 +431,7 @@ async function upsertPlugin(env, manifest) {
 }
 
 async function discoverHttpsPlugin(env, rawUrl) {
-  const base = String(rawUrl || "").replace(/\/+$/, "");
-  if (!/^https:\/\/[^/\s]+/i.test(base)) throw new Error("Provide a valid https:// plugin URL.");
+  const base = assertSafeHttpsUrl(rawUrl).replace(/\/+$/, "");
   const resp = await fetch(base + "/.well-known/mcp-plugin.json");
   if (!resp.ok) throw new Error(`Discovery failed (${resp.status}) at ${base}/.well-known/mcp-plugin.json`);
   const manifest = await resp.json();
@@ -257,12 +466,13 @@ const CORE_TOOLS = [
   },
   {
     name: "core_directory",
-    description: "Browse the official machine-readable directory of all 19 1-click mcp-plugin-* repositories (with repo URLs, Deploy to Cloudflare links, required bindings, and whether each plugin is installed on this Core).",
-    annotations: { title: "Browse Official MCP Plugin Directory", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    description: "Browse the machine-readable directory of official and imported marketplace plugins (with repo URLs, Deploy to Cloudflare links, required bindings, and live installed status).",
+    annotations: { title: "Browse MCP Plugin Directory", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       properties: {
-        category: { type: "string", description: "Optional filter: engineering, utilities, math, logic, data, quant, dashboard, stateful, ai, integrations." },
+        category: { type: "string", description: "Optional filter: engineering, utilities, math, logic, data, quant, dashboard, stateful, ai, integrations, community." },
+        include_markets: { type: "boolean", default: true, description: "Include plugins from imported custom markets." },
       },
     },
   },
@@ -308,16 +518,11 @@ async function handleMcpPost(request, env, ctx) {
     if (toolName === "core_catalog") {
       const [meta, plugins] = await Promise.all([getCatalogMeta(env), listPlugins(env)]);
       return jsonRpc(id, {
-        result: {
-          content: [{
-            type: "text",
-            text: JSON.stringify({ router: getRouterInfo(env), ...meta, plugins }, null, 2),
-          }],
-        },
+        result: { content: [{ type: "text", text: JSON.stringify({ router: getRouterInfo(env), ...meta, plugins }, null, 2) }] },
       });
     }
     if (toolName === "core_directory") {
-      const payload = await buildDirectoryPayload(env, params?.arguments?.category);
+      const payload = await buildDirectoryPayload(env, params?.arguments?.category, params?.arguments?.include_markets !== false);
       return jsonRpc(id, {
         result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] },
       });
@@ -355,8 +560,63 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    // Authenticated UI Marketplace
+    if (pathname === "/" || pathname === "/marketplace" || pathname === "/marketplace/") {
+      const authConfigured = isTokenConfigured(env);
+      const authenticated = authConfigured ? await isRequestAuthenticated(request, env) : false;
+      const html = renderMarketplaceHtml({
+        authenticated,
+        authConfigured,
+        coreVersion: getRouterInfo(env).version,
+        coreOrigin: url.origin,
+      });
+      return new Response(html, {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+
+    if (pathname === "/marketplace/login" && request.method === "POST") {
+      if (!isTokenConfigured(env)) {
+        return jsonResp({ error: "PLUGIN_REGISTER_TOKEN is not configured on mcp-core." }, 503);
+      }
+      try {
+        const body = await request.json();
+        if (!timingSafeEqual(body?.token, env.PLUGIN_REGISTER_TOKEN)) {
+          return jsonResp({ error: "Invalid PLUGIN_REGISTER_TOKEN." }, 401);
+        }
+        const cookieVal = await createSessionValue(env.PLUGIN_REGISTER_TOKEN);
+        const secure = url.protocol === "https:" ? "; Secure" : "";
+        return jsonResp(
+          { status: "authenticated" },
+          200,
+          { "Set-Cookie": `${SESSION_COOKIE}=${encodeURIComponent(cookieVal)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_SEC}${secure}` }
+        );
+      } catch {
+        return jsonResp({ error: "Invalid JSON payload." }, 400);
+      }
+    }
+
+    if (pathname === "/marketplace/logout" && request.method === "POST") {
+      const secure = url.protocol === "https:" ? "; Secure" : "";
+      return jsonResp(
+        { status: "signed_out" },
+        200,
+        { "Set-Cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}` }
+      );
+    }
+
+    if (pathname === "/marketplace/api/overview" && request.method === "GET") {
+      const authErr = await requireAuth(request, env);
+      if (authErr) return authErr;
+      return jsonResp(await buildMarketplaceOverview(env, url.searchParams.get("category")));
+    }
+
     if (pathname === "/health" || pathname === "/edge/health") {
-      const [meta, plugins] = await Promise.all([getCatalogMeta(env), listPlugins(env)]);
+      const [meta, plugins, markets] = await Promise.all([
+        getCatalogMeta(env),
+        listPlugins(env),
+        listCustomMarkets(env),
+      ]);
       return jsonResp({
         status: "ok",
         router: getRouterInfo(env),
@@ -364,11 +624,14 @@ export default {
         catalog_updated_at: meta.catalog_updated_at,
         registered_plugins: plugins.length,
         available_directory_plugins: OFFICIAL_PLUGIN_DIRECTORY.length,
-        auth_configured: Boolean(env?.PLUGIN_REGISTER_TOKEN && !env.PLUGIN_REGISTER_TOKEN.startsWith("replace-with-")),
+        custom_markets: markets.length,
+        auth_configured: isTokenConfigured(env),
         endpoints: {
+          marketplace: url.origin + "/marketplace",
           mcp: url.origin + "/mcp",
           catalog: url.origin + "/.well-known/mcp-catalog.json",
           directory: url.origin + "/registry/directory",
+          markets: url.origin + "/registry/markets",
           register: url.origin + "/registry/register",
           discover: url.origin + "/registry/discover",
         },
@@ -387,12 +650,60 @@ export default {
     }
 
     if (pathname === "/registry/directory" || pathname === "/.well-known/mcp-directory.json") {
-      const payload = await buildDirectoryPayload(env, url.searchParams.get("category"));
+      const includeMarkets = url.searchParams.get("include_markets") === "true";
+      const payload = await buildDirectoryPayload(env, url.searchParams.get("category"), includeMarkets);
       return jsonResp(payload);
     }
 
+    // Custom Market Management (Authenticated)
+    if (pathname === "/registry/markets" && request.method === "GET") {
+      const authErr = await requireAuth(request, env);
+      if (authErr) return authErr;
+      const overview = await buildMarketplaceOverview(env);
+      return jsonResp({ markets: overview.markets });
+    }
+
+    if (pathname === "/registry/markets" && request.method === "POST") {
+      const authErr = await requireAuth(request, env);
+      if (authErr) return authErr;
+      try {
+        const body = await request.json();
+        const res = await importOrSyncMarket(env, body || {});
+        return jsonResp({ status: "imported", ...res });
+      } catch (err) {
+        return jsonResp({ error: err.message }, 400);
+      }
+    }
+
+    const syncMatch = pathname.match(/^\/registry\/markets\/([^/]+)\/sync$/);
+    if (syncMatch && request.method === "POST") {
+      const authErr = await requireAuth(request, env);
+      if (authErr) return authErr;
+      const marketId = decodeURIComponent(syncMatch[1]);
+      const row = await env.REGISTRY_DB.prepare("SELECT * FROM mcp_markets WHERE market_id = ?").bind(marketId).first();
+      if (!row) return jsonResp({ error: "Market not found: " + marketId }, 404);
+      try {
+        const res = await importOrSyncMarket(env, { url: row.url, name: row.name, market_id: row.market_id });
+        return jsonResp({ status: "synced", ...res });
+      } catch (err) {
+        await env.REGISTRY_DB.prepare("UPDATE mcp_markets SET last_error = ?, updated_at = ? WHERE market_id = ?")
+          .bind(err.message.slice(0, 240), new Date().toISOString(), marketId).run();
+        return jsonResp({ error: err.message }, 502);
+      }
+    }
+
+    const delMktMatch = pathname.match(/^\/registry\/markets\/([^/]+)$/);
+    if (delMktMatch && request.method === "DELETE") {
+      const authErr = await requireAuth(request, env);
+      if (authErr) return authErr;
+      const marketId = decodeURIComponent(delMktMatch[1]);
+      if (marketId === "official") return jsonResp({ error: "Cannot delete built-in official market." }, 400);
+      const r = await env.REGISTRY_DB.prepare("DELETE FROM mcp_markets WHERE market_id = ?").bind(marketId).run();
+      return jsonResp({ status: "deleted", market_id: marketId, changes: r.meta?.changes || 0 });
+    }
+
     if (pathname === "/registry/register" && request.method === "POST") {
-      const authErr = requireRegisterAuth(request, env);
+      const authErr = await requireAuth(request, env);
       if (authErr) return authErr;
       try {
         const body = await request.json();
@@ -407,7 +718,7 @@ export default {
     }
 
     if (pathname === "/registry/discover" && request.method === "POST") {
-      const authErr = requireRegisterAuth(request, env);
+      const authErr = await requireAuth(request, env);
       if (authErr) return authErr;
       try {
         const body = await request.json().catch(() => ({}));
@@ -431,7 +742,7 @@ export default {
     }
 
     if (pathname.startsWith("/registry/plugins/") && request.method === "DELETE") {
-      const authErr = requireRegisterAuth(request, env);
+      const authErr = await requireAuth(request, env);
       if (authErr) return authErr;
       const pluginId = decodeURIComponent(pathname.slice("/registry/plugins/".length)).trim();
       if (!pluginId) return jsonResp({ error: "Missing plugin_id." }, 400);
@@ -462,6 +773,11 @@ export default {
       }
     }
 
-    return jsonResp({ error: "Not Found", catalog: url.origin + "/.well-known/mcp-catalog.json", directory: url.origin + "/registry/directory" }, 404);
+    return jsonResp({
+      error: "Not Found",
+      marketplace: url.origin + "/marketplace",
+      catalog: url.origin + "/.well-known/mcp-catalog.json",
+      directory: url.origin + "/registry/directory",
+    }, 404);
   },
 };

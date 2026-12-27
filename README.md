@@ -1,22 +1,23 @@
 # mcp-core
 
-Pluggable, auto-discoverable **Cloudflare Workers MCP Core Router** with a D1 plugin registry, deployment-timestamp (`deployed_at`) + SHA-256 `schema_hash` versioning, machine-readable plugin directory, and constant-time Bearer token registration auth.
+Pluggable, auto-discoverable **Cloudflare Workers MCP Core Router** with a D1 plugin registry, built-in **authenticated UI Marketplace** (with custom market imports), deployment-timestamp (`deployed_at`) + SHA-256 `schema_hash` versioning, and constant-time Bearer/session auth.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mdesenfants/mcp-core)
 
 ## Features
 
-- **1-Click Deploy:** Automatically provisions the `mcp-core-registry` D1 database, applies `migrations/0001_registry.sql`, and prompts for `PLUGIN_REGISTER_TOKEN`.
-- **Auto-Discovery & Drift Detection:** Plugins expose `GET /.well-known/mcp-plugin.json` and stamp `X-Plugin-Deployed-At` + `X-Plugin-Schema-Hash` headers on responses. When a plugin is redeployed, `mcp-core` refreshes its manifest asynchronously and bumps `catalog_version`.
-- **Machine-Readable Directory:** `GET /registry/directory` (and the `core_directory` MCP tool) lists all 19 official plugins, required bindings, 1-click deploy URLs, and live `installed` status against D1.
-- **Zero-Config Routing:** Routes both MCP JSON-RPC (`POST /mcp`) and plugin web UIs (such as `/circuit/sim`, `/3d/view`, `/qr/view`, `/allowance/kiosk`) through a single endpoint.
+- **1-Click Deploy:** Automatically provisions the `mcp-core-registry` D1 database, applies `migrations/0001_registry.sql` and `0002_markets.sql`, and prompts for `PLUGIN_REGISTER_TOKEN`.
+- **Authenticated UI Marketplace (`/marketplace`):** Out-of-the-box browser UI unlocked with your `PLUGIN_REGISTER_TOKEN` (HMAC-signed `HttpOnly` session cookie) to browse plugins, launch 1-click deploys, connect deployed plugin URLs, and import custom `mcp-market-v1` JSON feeds.
+- **Auto-Discovery & Drift Detection:** Plugins expose `GET /.well-known/mcp-plugin.json` and stamp `X-Plugin-Deployed-At` + `X-Plugin-Schema-Hash` headers. When a plugin is redeployed, `mcp-core` refreshes its manifest asynchronously and bumps `catalog_version`.
+- **Machine-Readable Directory:** `GET /registry/directory` and the `core_directory` MCP tool expose all official and imported plugins with live `installed` status.
+- **Contributor & Agent Guide:** See [`AGENTS.md`](./AGENTS.md) for wire protocols (`mcp-pluggable-v1`, `mcp-market-v1`), extension templates, and security rules.
 
 ## Quickstart (2 Minutes)
 
 1. Click **Deploy to Cloudflare** above to deploy `mcp-core`.
 2. When prompted for `PLUGIN_REGISTER_TOKEN`, paste a random secret (e.g., `openssl rand -hex 24`).
-3. Visit `https://<your-core>.workers.dev/.well-known/mcp-catalog.json` to confirm `mcp-core` is live.
-4. Click **Deploy to Cloudflare** on any plugin below, entering your `CORE_ROUTER_URL` and the same `PLUGIN_REGISTER_TOKEN` so it auto-registers on first request.
+3. Open `https://<your-core>.workers.dev/marketplace` and sign in with `PLUGIN_REGISTER_TOKEN`.
+4. Deploy any plugin from the Marketplace (or import your own market JSON URL), then register its Worker URL in the **Connect Deployed Plugin** tab.
 
 ---
 
@@ -61,11 +62,13 @@ Every plugin works standalone or auto-registers with `mcp-core`.
 
 | Endpoint | Auth | Purpose |
 | :--- | :---: | :--- |
+| `GET /` · `GET /marketplace` | Session Cookie | Authenticated UI Marketplace (browse, deploy, connect, import markets) |
+| `POST /marketplace/login` · `/logout` | Token / Cookie | Exchanges `PLUGIN_REGISTER_TOKEN` for an HMAC-SHA256 `HttpOnly` cookie |
 | `POST /mcp` | Public / Access | MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `core_catalog`, `core_directory`) |
 | `GET /.well-known/mcp-catalog.json` | Public | Live `catalog_version`, `catalog_updated_at`, and registered plugins |
-| `GET /registry/directory` | Public | Machine-readable JSON directory of all 19 official plugins + live `installed` status (`?category=` filter) |
-| `GET /.well-known/mcp-directory.json` | Public | Alias for `GET /registry/directory` |
-| `GET /health` | Public | Core version, `deployed_at`, and registry/directory summary |
-| `POST /registry/register` | Bearer | Register or update a plugin manifest |
-| `POST /registry/discover` | Bearer | Fetch `/.well-known/mcp-plugin.json` from `{ "url": "https://..." }` (or refresh all) |
-| `DELETE /registry/plugins/:id` | Bearer | Unregister a plugin and bump `catalog_version` |
+| `GET /registry/directory` | Public | Machine-readable JSON directory (`?category=`, `?include_markets=true`) |
+| `GET /POST /registry/markets` | Bearer / Session | List or import custom `mcp-market-v1` JSON feeds (SSRF-guarded `https://` only) |
+| `POST /registry/markets/:id/sync` | Bearer / Session | Re-fetch and update a custom market feed in D1 |
+| `DELETE /registry/markets/:id` | Bearer / Session | Remove a custom market |
+| `POST /registry/register` · `/discover` | Bearer / Session | Register a plugin manifest or discover from `https://<plugin>/.well-known/mcp-plugin.json` |
+| `DELETE /registry/plugins/:id` | Bearer / Session | Unregister a plugin and bump `catalog_version` |
