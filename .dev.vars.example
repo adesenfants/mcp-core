@@ -1,0 +1,6 @@
+# Shared secret required as `Authorization: Bearer <token>` for:
+#   POST /registry/register
+#   POST /registry/discover
+#   DELETE /registry/plugins/:plugin_id
+# Generate with: openssl rand -hex 24
+PLUGIN_REGISTER_TOKEN="replace-with-a-random-48-hex-char-secret"

@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mcp-core",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "CORE_VERSION": "3.0.0",
+    "CORE_DEPLOYED_AT": ""
+  },
+  "d1_databases": [
+    {
+      "binding": "REGISTRY_DB",
+      "database_name": "mcp-core-registry",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
+}
