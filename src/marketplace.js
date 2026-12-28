@@ -43,7 +43,7 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
   .flash{padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:.86rem;display:none;}
   .flash.ok{display:block;background:#064e3b;color:#d1fae5;border:1px solid var(--ok);}
   .flash.err{display:block;background:#7f1d1d;color:#fee2e2;border:1px solid var(--err);}
-  .tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
+  .tabs{display:flex;gap:8px;margin-bottom:14px;}
   .tab{background:#1e293b;color:var(--muted);border:1px solid var(--border);}
   .tab.active{background:var(--accent);color:#0f172a;border-color:var(--accent);}
   table{width:100%;border-collapse:collapse;font-size:.85rem;}
@@ -179,22 +179,13 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
       });
 
       async function loadState() {
-        try {
-          const r = await fetch("/marketplace/api/overview", { credentials: "same-origin" });
-          if (r.status === 401) { location.reload(); return; }
-          if (!r.ok) {
-            const errTxt = await r.text().catch(() => "");
-            throw new Error("HTTP " + r.status + (errTxt ? ": " + errTxt.slice(0, 140) : ""));
-          }
-          state = await r.json();
-          populateFilters();
-          renderPlugins();
-          renderMarkets();
-          renderInstalled();
-        } catch (err) {
-          document.getElementById("statsLine").textContent = "Failed to load marketplace.";
-          showFlash("Load error: " + err.message, true);
-        }
+        const r = await fetch("/marketplace/api/overview");
+        if (r.status === 401) { location.reload(); return; }
+        state = await r.json();
+        populateFilters();
+        renderPlugins();
+        renderMarkets();
+        renderInstalled();
       }
 
       function populateFilters() {
@@ -249,7 +240,7 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
             '<div class="card-foot">' +
               (p.deploy_url ? '<a class="btn" href="' + esc(p.deploy_url) + '" target="_blank" rel="noopener">Deploy to Cloudflare</a>' : '') +
               (p.repo_url ? '<a class="btn sec" href="' + esc(p.repo_url) + '" target="_blank" rel="noopener">Repo</a>' : '') +
-              (p.installed ? '<button class="danger" data-action="uninstall" data-id="' + esc(p.plugin_id) + '">Unregister</button>' : '') +
+              (p.installed ? '<button class="danger" data-action="uninstall-plugin" data-id="' + esc(p.plugin_id) + '">Unregister</button>' : '') +
             '</div></article>';
         }).join("") || '<p class="muted">No plugins match the current filter.</p>';
       }
@@ -274,30 +265,36 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
         body.innerHTML = state.installed.map((p) =>
           '<tr><td><code>' + esc(p.plugin_id) + '</code></td><td>v' + esc(p.version) + '</td>' +
           '<td><code>' + esc(p.deployed_at) + '</code></td><td><code>' + esc(p.base_url || p.binding_name || "-") + '</code></td>' +
-          '<td><button class="danger" data-action="uninstall" data-id="' + esc(p.plugin_id) + '">Unregister</button></td></tr>'
+          '<td><button class="danger" data-action="uninstall-plugin" data-id="' + esc(p.plugin_id) + '">Unregister</button></td></tr>'
         ).join("") || '<tr><td colspan="5" class="muted">No plugins registered yet.</td></tr>';
       }
 
-      document.addEventListener("click", async (e) => {
-        const btn = e.target.closest("button[data-action]");
+      async function syncMarket(id) {
+        const r = await fetch("/registry/markets/" + encodeURIComponent(id) + "/sync", { method: "POST" });
+        const d = await r.json().catch(() => ({}));
+        showFlash(r.ok ? "Synced market '" + id + "' (" + (d.plugin_count ?? 0) + " plugins)." : (d.error || "Sync failed."), !r.ok);
+        await loadState();
+      }
+      async function deleteMarket(id) {
+        const r = await fetch("/registry/markets/" + encodeURIComponent(id), { method: "DELETE" });
+        const d = await r.json().catch(() => ({}));
+        showFlash(r.ok ? "Removed market '" + id + "'." : (d.error || "Remove failed."), !r.ok);
+        await loadState();
+      }
+      async function uninstallPlugin(id) {
+        const r = await fetch("/registry/plugins/" + encodeURIComponent(id), { method: "DELETE" });
+        const d = await r.json().catch(() => ({}));
+        showFlash(r.ok ? "Unregistered plugin '" + id + "' (catalog v" + d.catalog_version + ")." : (d.error || "Unregister failed."), !r.ok);
+        await loadState();
+      }
+
+      document.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("button[data-action]");
         if (!btn) return;
-        const action = btn.dataset.action, id = btn.dataset.id;
-        if (action === "sync-market") {
-          const r = await fetch("/registry/markets/" + encodeURIComponent(id) + "/sync", { method: "POST" });
-          const d = await r.json().catch(() => ({}));
-          showFlash(r.ok ? "Synced market '" + id + "' (" + (d.plugin_count ?? 0) + " plugins)." : (d.error || "Sync failed."), !r.ok);
-          await loadState();
-        } else if (action === "delete-market") {
-          const r = await fetch("/registry/markets/" + encodeURIComponent(id), { method: "DELETE" });
-          const d = await r.json().catch(() => ({}));
-          showFlash(r.ok ? "Removed market '" + id + "'." : (d.error || "Remove failed."), !r.ok);
-          await loadState();
-        } else if (action === "uninstall") {
-          const r = await fetch("/registry/plugins/" + encodeURIComponent(id), { method: "DELETE" });
-          const d = await r.json().catch(() => ({}));
-          showFlash(r.ok ? "Unregistered plugin '" + id + "' (catalog v" + d.catalog_version + ")." : (d.error || "Unregister failed."), !r.ok);
-          await loadState();
-        }
+        const act = btn.dataset.action, id = btn.dataset.id;
+        if (act === "uninstall-plugin") uninstallPlugin(id);
+        else if (act === "sync-market") syncMarket(id);
+        else if (act === "delete-market") deleteMarket(id);
       });
 
       document.getElementById("importMarketForm").addEventListener("submit", async (e) => {
@@ -338,8 +335,7 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
         }
       });
 
-      const lo = document.getElementById("logoutBtn");
-      if (lo) lo.onclick = async () => {
+      document.getElementById("logoutBtn").onclick = async () => {
         await fetch("/marketplace/logout", { method: "POST" });
         location.reload();
       };
