@@ -1,5 +1,5 @@
 // ============================================================================
-// Authenticated Marketplace UI Renderer for mcp-core (v3.2.0)
+// Authenticated Marketplace UI Renderer for mcp-core (v3.2.1)
 // Self-contained, zero-build HTML/CSS/JS app served at GET /marketplace (and /).
 // Uses HttpOnly HMAC-SHA256 session cookie derived from PLUGIN_REGISTER_TOKEN.
 // ============================================================================
@@ -43,7 +43,7 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
   .flash{padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:.86rem;display:none;}
   .flash.ok{display:block;background:#064e3b;color:#d1fae5;border:1px solid var(--ok);}
   .flash.err{display:block;background:#7f1d1d;color:#fee2e2;border:1px solid var(--err);}
-  .tabs{display:flex;gap:8px;margin-bottom:14px;}
+  .tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
   .tab{background:#1e293b;color:var(--muted);border:1px solid var(--border);}
   .tab.active{background:var(--accent);color:#0f172a;border-color:var(--accent);}
   table{width:100%;border-collapse:collapse;font-size:.85rem;}
@@ -179,13 +179,22 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
       });
 
       async function loadState() {
-        const r = await fetch("/marketplace/api/overview");
-        if (r.status === 401) { location.reload(); return; }
-        state = await r.json();
-        populateFilters();
-        renderPlugins();
-        renderMarkets();
-        renderInstalled();
+        try {
+          const r = await fetch("/marketplace/api/overview", { credentials: "same-origin" });
+          if (r.status === 401) { location.reload(); return; }
+          if (!r.ok) {
+            const errTxt = await r.text().catch(() => "");
+            throw new Error("HTTP " + r.status + (errTxt ? ": " + errTxt.slice(0, 140) : ""));
+          }
+          state = await r.json();
+          populateFilters();
+          renderPlugins();
+          renderMarkets();
+          renderInstalled();
+        } catch (err) {
+          document.getElementById("statsLine").textContent = "Failed to load marketplace.";
+          showFlash("Load error: " + err.message, true);
+        }
       }
 
       function populateFilters() {
@@ -240,7 +249,7 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
             '<div class="card-foot">' +
               (p.deploy_url ? '<a class="btn" href="' + esc(p.deploy_url) + '" target="_blank" rel="noopener">Deploy to Cloudflare</a>' : '') +
               (p.repo_url ? '<a class="btn sec" href="' + esc(p.repo_url) + '" target="_blank" rel="noopener">Repo</a>' : '') +
-              (p.installed ? '<button class="danger" onclick="uninstallPlugin(\\'' + esc(p.plugin_id) + '\\')">Unregister</button>' : '') +
+              (p.installed ? '<button class="danger" data-action="uninstall" data-id="' + esc(p.plugin_id) + '">Unregister</button>' : '') +
             '</div></article>';
         }).join("") || '<p class="muted">No plugins match the current filter.</p>';
       }
@@ -250,8 +259,8 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
         body.innerHTML = state.markets.map((m) => {
           const actions = m.builtin
             ? '<span class="muted">Built-in</span>'
-            : '<button class="sec" onclick="syncMarket(\\'' + esc(m.market_id) + '\\')">Sync</button> ' +
-              '<button class="danger" onclick="deleteMarket(\\'' + esc(m.market_id) + '\\')">Remove</button>';
+            : '<button class="sec" data-action="sync-market" data-id="' + esc(m.market_id) + '">Sync</button> ' +
+              '<button class="danger" data-action="delete-market" data-id="' + esc(m.market_id) + '">Remove</button>';
           return '<tr><td><strong>' + esc(m.name) + '</strong><br><span class="muted"><code>' + esc(m.market_id) + '</code></span></td>' +
             '<td><code>' + esc(m.url) + '</code>' + (m.last_error ? '<br><span class="badge b-warn">' + esc(m.last_error) + '</span>' : '') + '</td>' +
             '<td>' + m.plugin_count + '</td>' +
@@ -265,28 +274,31 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
         body.innerHTML = state.installed.map((p) =>
           '<tr><td><code>' + esc(p.plugin_id) + '</code></td><td>v' + esc(p.version) + '</td>' +
           '<td><code>' + esc(p.deployed_at) + '</code></td><td><code>' + esc(p.base_url || p.binding_name || "-") + '</code></td>' +
-          '<td><button class="danger" onclick="uninstallPlugin(\\'' + esc(p.plugin_id) + '\\')">Unregister</button></td></tr>'
+          '<td><button class="danger" data-action="uninstall" data-id="' + esc(p.plugin_id) + '">Unregister</button></td></tr>'
         ).join("") || '<tr><td colspan="5" class="muted">No plugins registered yet.</td></tr>';
       }
 
-      window.syncMarket = async (id) => {
-        const r = await fetch("/registry/markets/" + encodeURIComponent(id) + "/sync", { method: "POST" });
-        const d = await r.json().catch(() => ({}));
-        showFlash(r.ok ? "Synced market '" + id + "' (" + (d.plugin_count ?? 0) + " plugins)." : (d.error || "Sync failed."), !r.ok);
-        await loadState();
-      };
-      window.deleteMarket = async (id) => {
-        const r = await fetch("/registry/markets/" + encodeURIComponent(id), { method: "DELETE" });
-        const d = await r.json().catch(() => ({}));
-        showFlash(r.ok ? "Removed market '" + id + "'." : (d.error || "Remove failed."), !r.ok);
-        await loadState();
-      };
-      window.uninstallPlugin = async (id) => {
-        const r = await fetch("/registry/plugins/" + encodeURIComponent(id), { method: "DELETE" });
-        const d = await r.json().catch(() => ({}));
-        showFlash(r.ok ? "Unregistered plugin '" + id + "' (catalog v" + d.catalog_version + ")." : (d.error || "Unregister failed."), !r.ok);
-        await loadState();
-      };
+      document.addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-action]");
+        if (!btn) return;
+        const action = btn.dataset.action, id = btn.dataset.id;
+        if (action === "sync-market") {
+          const r = await fetch("/registry/markets/" + encodeURIComponent(id) + "/sync", { method: "POST" });
+          const d = await r.json().catch(() => ({}));
+          showFlash(r.ok ? "Synced market '" + id + "' (" + (d.plugin_count ?? 0) + " plugins)." : (d.error || "Sync failed."), !r.ok);
+          await loadState();
+        } else if (action === "delete-market") {
+          const r = await fetch("/registry/markets/" + encodeURIComponent(id), { method: "DELETE" });
+          const d = await r.json().catch(() => ({}));
+          showFlash(r.ok ? "Removed market '" + id + "'." : (d.error || "Remove failed."), !r.ok);
+          await loadState();
+        } else if (action === "uninstall") {
+          const r = await fetch("/registry/plugins/" + encodeURIComponent(id), { method: "DELETE" });
+          const d = await r.json().catch(() => ({}));
+          showFlash(r.ok ? "Unregistered plugin '" + id + "' (catalog v" + d.catalog_version + ")." : (d.error || "Unregister failed."), !r.ok);
+          await loadState();
+        }
+      });
 
       document.getElementById("importMarketForm").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -326,7 +338,8 @@ export function renderMarketplaceHtml({ authenticated, authConfigured, coreVersi
         }
       });
 
-      document.getElementById("logoutBtn").onclick = async () => {
+      const lo = document.getElementById("logoutBtn");
+      if (lo) lo.onclick = async () => {
         await fetch("/marketplace/logout", { method: "POST" });
         location.reload();
       };
