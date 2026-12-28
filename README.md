@@ -4,6 +4,15 @@ Pluggable, auto-discoverable **Cloudflare Workers MCP Core Router** with a D1 pl
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mdesenfants/mcp-core)
 
+## Why It Exists (Agent Accuracy Architecture)
+
+Language models are next-token predictors—not exact arithmetic engines, spatial solvers, stateful ledgers, or live registries. Tokenization splits numbers and identifiers across arbitrary boundaries, context windows decay or contradict themselves, and unverified tool routing silently drifts when deployments change.
+
+`mcp-core` treats tool execution as a **systems-engineering boundary**:
+- **Schema & deployment drift control:** Tracks `version`, `deployed_at`, and `schema_hash` in D1 so agents never operate against stale tool contracts.
+- **Deterministic offloading:** Pairs `mcp-core` with 19 focused `mcp-plugin-*` Workers that return exact MNA circuit diagnostics, AST calculus, Horn-clause proofs, CSG meshes, calibrated probabilities, and audited D1 state.
+- **Progressive disclosure & auth:** Exposes a single authenticated `/marketplace` UI and `/registry/directory` index so humans and agents can discover, verify, and wire capabilities without monolithic redeployments.
+
 ## Features
 
 - **1-Click Deploy:** Automatically provisions the `mcp-core-registry` D1 database, applies `migrations/0001_registry.sql` and `0002_markets.sql`, and prompts for `PLUGIN_REGISTER_TOKEN`.
