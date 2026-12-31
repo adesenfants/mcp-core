@@ -33,11 +33,11 @@ Models also have no durable memory of what ran five minutes ago. They cannot tel
 
 ---
 
-## Plugin Directory (19 Plugins)
+## Plugin Directory
 
 Each plugin can run standalone or register with `mcp-core`.
 
-### Stateless Compute, Engineering & Logic (13)
+### Stateless Compute, Engineering & Logic
 
 | Plugin | What It Does | Everyday Example | 1-Click Deploy |
 | :--- | :--- | :--- | :---: |
@@ -55,7 +55,7 @@ Each plugin can run standalone or register with `mcp-core`.
 | **[mcp-plugin-maker](https://github.com/mdesenfants/mcp-plugin-maker)** | 1D/2D cut lists with SVG, wire drop, solar, grades, heat/pipes | Lays out sheet cuts with kerf or checks long cable voltage drop. | [![Deploy](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mdesenfants/mcp-plugin-maker) |
 | **[mcp-plugin-data](https://github.com/mdesenfants/mcp-plugin-data)** | Shortest paths, time-series checks, diffs, text stats, SQL | Finds the fastest stop order or compares two config files. | [![Deploy](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mdesenfants/mcp-plugin-data) |
 
-### Stateful, AI & Dashboard Plugins (6)
+### Stateful, AI & Dashboard Plugins
 
 | Plugin | What It Does | Everyday Example | 1-Click Deploy |
 | :--- | :--- | :--- | :---: |
