@@ -1,5 +1,5 @@
 // ============================================================================
-// mcp-core (v3.2.0)
+// mcp-core (v3.3.0)
 // Pluggable, auto-discoverable Cloudflare Workers MCP Core router with:
 //   - D1 plugin registry (mcp_plugins + catalog_meta)
 //   - Authenticated UI Marketplace (/marketplace) with built-in + custom markets
@@ -19,7 +19,7 @@ const SESSION_TTL_SEC = 86400 * 7;
 function getRouterInfo(env) {
   return {
     name: "mcp-core",
-    version: env?.CORE_VERSION || "3.2.0",
+    version: env?.CORE_VERSION || "3.3.0",
     deployed_at: env?.CORE_DEPLOYED_AT || BOOT_TIME,
     protocol: "mcp-pluggable-v1",
   };
@@ -110,6 +110,18 @@ async function requireAuth(request, env) {
     return jsonResp({ error: "Unauthorized: valid Bearer token or marketplace session required." }, 401);
   }
   return null;
+}
+
+// Optional lock for the MCP endpoint. Unset means public, as before.
+function requireMcpAccess(request, env) {
+  const expected = env?.MCP_ACCESS_TOKEN;
+  if (!expected) return null;
+  if (String(expected).startsWith("replace-with-")) {
+    return jsonResp({ error: "MCP_ACCESS_TOKEN is still set to a placeholder on mcp-core." }, 503);
+  }
+  const match = (request.headers.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+  if (match && timingSafeEqual(match[1].trim(), expected)) return null;
+  return jsonResp({ error: "Unauthorized: valid MCP access token required." }, 401, { "WWW-Authenticate": "Bearer" });
 }
 
 function parseSemver(v) {
@@ -756,6 +768,8 @@ export default {
     }
 
     if (pathname === "/mcp" || pathname === "/edge/mcp") {
+      const accessErr = requireMcpAccess(request, env);
+      if (accessErr) return accessErr;
       if (request.method === "POST") return handleMcpPost(request, env, ctx);
       return new Response("Method Not Allowed", { status: 405 });
     }

@@ -151,6 +151,7 @@ mcp-plugin-<name>/
 - **Fail-closed authentication:** Never fall back to unauthenticated access when `PLUGIN_REGISTER_TOKEN` is unset or still set to a placeholder (`replace-with-*`). Return HTTP `503`.
 - **Constant-time verification:** Always use `timingSafeEqual` for Bearer tokens and HMAC-SHA256 session cookies (`HttpOnly; Secure; SameSite=Strict`).
 - **No `eval` / `new Function`:** Write recursive-descent parsers for math, JQL, or expression evaluation.
+- **Optional MCP lock:** When `MCP_ACCESS_TOKEN` is set, `/mcp` and `/edge/mcp` require it as a Bearer token. It is separate from `PLUGIN_REGISTER_TOKEN`, so MCP clients never hold the admin secret.
 - **No personal data or hardcoded domains:** Never commit real emails, private domains, API keys, or personal names in public templates or seed migrations.
 - **Standalone compatibility:** Every plugin's `POST /mcp` must handle `initialize`, `ping`, `tools/list`, and `tools/call` cleanly even when not connected to `mcp-core`.
 
